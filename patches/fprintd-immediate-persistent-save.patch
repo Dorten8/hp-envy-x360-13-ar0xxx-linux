@@ -1,40 +1,45 @@
+From: synaptics-tudor-00c9-fedora contributors
+Subject: [PATCH] Load and save libfprint persistent device data (TLS pairing)
+
+Match-on-chip sensors driven by the synatlsmoc driver (Synaptics Tudor,
+e.g. 06cb:00c9) pair with the host over TLS. The host half of the pairing
+is exposed by libfprint as the device's persistent data and must survive
+fprintd restarts, otherwise every new fprintd instance re-pairs and the
+prints stored on the chip can no longer be matched.
+
+This loads the data from /var/lib/fprint/0-persistent/<driver>/<device-id>
+when the device is created and saves it whenever the driver updates it.
+
+Based on the patch shipped by github.com/Dorten8/hp-envy-x360-13-ar0xxx-linux
+(itself derived from github.com/vojtapl/libfprint), with these fixes:
+ - keep FILE_STORAGE_PATH at /var/lib/fprint (it pointed at a developer's
+   home directory, /home/vojtapl/test)
+ - initialise `contents` (g_autofree) so a missing file does not free an
+   uninitialised pointer
+ - treat a missing file (first use, before pairing) as success
+ - drop leftover g_critical() debug messages
+---
 diff --git a/src/device.c b/src/device.c
-index 5c2487f..114f5e2 100644
+index 4de4a10..637d671 100644
 --- a/src/device.c
 +++ b/src/device.c
-@@ -22,6 +22,7 @@
- 
- #include <glib/gi18n.h>
- #include <gio/gio.h>
-+#include <glib.h>
- #include <polkit/polkit.h>
- #include <fprint.h>
- 
-@@ -224,17 +225,23 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC (FprintDeviceActionUnset, auto_device_action_unset
+@@ -232,11 +232,15 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC (FprintDeviceActionUnset, auto_device_action_unset
  static void
  fprint_device_dispose (GObject *object)
  {
-+
 +  g_autoptr(GError) error = NULL;
    FprintDevice *self = (FprintDevice *) object;
    FprintDevicePrivate *priv = fprint_device_get_instance_private (self);
  
    g_hash_table_remove_all (priv->clients);
  
-+  if (!store.persistent_data_save (priv->dev, &error))
++  if (priv->dev && !store.persistent_data_save (priv->dev, &error))
 +    g_warning ("Failed to save persistent data: %s", error->message);
 +
    G_OBJECT_CLASS (fprint_device_parent_class)->dispose (object);
  }
  
- static void
- fprint_device_finalize (GObject *object)
- {
-+
-   FprintDevice *self = (FprintDevice *) object;
-   FprintDevicePrivate *priv = fprint_device_get_instance_private (self);
- 
-@@ -363,9 +370,21 @@ on_temperature_changed (FprintDevice *rdev,
+@@ -371,9 +375,20 @@ on_temperature_changed (FprintDevice *rdev,
    g_object_notify (G_OBJECT (rdev), "busy");
  }
  
@@ -51,12 +56,11 @@ index 5c2487f..114f5e2 100644
  static void
  fprint_device_constructed (GObject *object)
  {
-+
 +  g_autoptr(GError) error = NULL;
    FprintDevice *rdev = FPRINT_DEVICE (object);
    FprintDBusDevice *dbus_dev = FPRINT_DBUS_DEVICE (rdev);
    FprintDevicePrivate *priv = fprint_device_get_instance_private (rdev);
-@@ -392,6 +411,13 @@ fprint_device_constructed (GObject *object)
+@@ -400,6 +415,13 @@ fprint_device_constructed (GObject *object)
                             rdev, G_CONNECT_SWAPPED);
    on_temperature_changed (rdev, NULL, priv->dev);
  
@@ -71,29 +75,25 @@ index 5c2487f..114f5e2 100644
  }
  
 diff --git a/src/file_storage.c b/src/file_storage.c
-index e12fe58..87f1f3b 100644
+index e12fe58..d8fd9de 100644
 --- a/src/file_storage.c
 +++ b/src/file_storage.c
-@@ -39,7 +39,10 @@
- 
+@@ -40,6 +40,8 @@
  #include "file_storage.h"
  
--#define FILE_STORAGE_PATH "/var/lib/fprint"
-+// #define FILE_STORAGE_PATH "/var/lib/fprint"
-+#define FILE_STORAGE_PATH "/home/vojtapl/test"
+ #define FILE_STORAGE_PATH "/var/lib/fprint"
 +/* Starts with a number as that is not valid in a username */
 +#define PERSISTENT_DATA_DIR "0-persistent"
  #define DIR_PERMS 0700
  
  static char *storage_path = NULL;
-@@ -353,9 +356,80 @@ file_storage_discover_users (void)
+@@ -353,6 +355,81 @@ file_storage_discover_users (void)
    return list;
  }
  
 +gboolean
 +file_storage_persistent_data_save (FpDevice *dev, GError **error)
 +{
-+   g_critical("Save called!");
 +  g_autofree gchar *dir = NULL;
 +  g_autofree gchar *path = NULL;
 +  g_autofree guint8 *cur_contents = NULL;
@@ -146,35 +146,29 @@ index e12fe58..87f1f3b 100644
 +gboolean
 +file_storage_persistent_data_load (FpDevice *dev, GError **error)
 +{
-+   g_critical("Load called!");
 +  g_autofree gchar *path = NULL;
-+  g_autofree gchar *contents;
-+  gsize length;
++  g_autofree gchar *contents = NULL;
++  gsize length = 0;
++  g_autoptr(GError) local_error = NULL;
 +
 +  path = g_build_filename (get_storage_path (), PERSISTENT_DATA_DIR, fp_device_get_driver (dev), fp_device_get_device_id (dev), NULL);
 +
-+  if (!g_file_get_contents (path, &contents, &length, error))
-+    return FALSE;
++  if (!g_file_get_contents (path, &contents, &length, &local_error))
++    {
++      /* No saved data yet (first use, before pairing): not an error. */
++      if (g_error_matches (local_error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
++        return TRUE;
++      g_propagate_error (error, g_steal_pointer (&local_error));
++      return FALSE;
++    }
 +
 +  /* Pass over to device */
-+  return fp_device_set_persistent_data (dev, contents, length, error);
++  return fp_device_set_persistent_data (dev, (guchar *) contents, length, error);
 +}
 +
  int
  file_storage_init (void)
  {
-+   g_critical("Init called!");
-   /* Nothing to do */
-   return 0;
- }
-@@ -363,6 +437,7 @@ file_storage_init (void)
- int
- file_storage_deinit (void)
- {
-+   g_critical("Deinit called!");
-   g_clear_pointer (&storage_path, g_free);
-   return 0;
- }
 diff --git a/src/file_storage.h b/src/file_storage.h
 index 29e70df..37a5881 100644
 --- a/src/file_storage.h
